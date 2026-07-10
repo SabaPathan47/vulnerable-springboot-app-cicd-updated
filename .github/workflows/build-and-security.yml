@@ -1,0 +1,195 @@
+name: Build & Security
+
+on:
+  push:
+    branches: [main, master, 'feature/**']
+  pull_request:
+    branches: [main, master, 'feature/**']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  security-events: write
+
+jobs:
+  # ---------------------------------------------------------------
+  # 1. BUILD + UNIT TEST + COVERAGE + AI TEST-QUALITY REPORT
+  # ---------------------------------------------------------------
+  build-test:
+    name: Build, Test & Coverage
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+
+      - name: Compile
+        run: mvn -B -ntp compile
+
+      - name: Run unit tests with coverage (JaCoCo)
+        run: mvn -B -ntp test
+
+      - name: Upload test & coverage artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-and-coverage-reports
+          path: |
+            target/surefire-reports/**
+            target/site/jacoco/**
+          if-no-files-found: warn
+          retention-days: 30
+
+      # ---- test-report-agent ----
+      # Runs the Claude Code CLI against .claude/agents/test-report-agent.md
+      # and writes .claude/reports/TEST_QUALITY_REPORT.md.
+      # Requires the ANTHROPIC_API_KEY repository secret.
+      - name: Install Claude Code CLI
+        if: always()
+        run: |
+          curl -fsSL https://claude.ai/install.sh | bash
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Run test-report-agent
+        if: always()
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          mkdir -p .claude/reports
+          claude \
+            --agent test-report-agent \
+            --print \
+            --output-format text \
+            "Read target/surefire-reports/*.xml and target/site/jacoco/jacoco.xml (or jacoco.csv) from this Maven build. Produce TEST_QUALITY_REPORT.md as described in .claude/agents/test-report-agent.md and write it to .claude/reports/TEST_QUALITY_REPORT.md."
+
+      - name: Upload test-quality report
+        if: always() && hashFiles('.claude/reports/TEST_QUALITY_REPORT.md') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-quality-report
+          path: .claude/reports/TEST_QUALITY_REPORT.md
+          retention-days: 90
+
+      - name: Commit test-quality report back to branch
+        if: always() && hashFiles('.claude/reports/TEST_QUALITY_REPORT.md') != ''
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f .claude/reports/TEST_QUALITY_REPORT.md
+          if git diff --cached --quiet; then
+            echo "No changes to report."
+          else
+            git commit -m "chore(tests): refresh TEST_QUALITY_REPORT.md"
+            git push
+          fi
+
+  # ---------------------------------------------------------------
+  # 2. SECURITY: SECRET SCAN + TRIVY DEPENDENCY SCAN + AI REPORT
+  # ---------------------------------------------------------------
+  security:
+    name: Security
+    runs-on: ubuntu-latest
+    needs: build-test
+    permissions:
+      contents: write
+      security-events: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # ---- Secret scanning on every push ----
+      - name: Gitleaks secret scan
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # ---- Trivy dependency / filesystem vulnerability scan ----
+      - name: Trivy filesystem scan (SARIF for code scanning)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          format: sarif
+          output: trivy-fs-report.sarif
+          severity: CRITICAL,HIGH,MEDIUM
+          exit-code: '0' # don't hard-fail the job here; the AI report gives the human-readable signal below
+
+      - name: Upload SARIF to code scanning
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-fs-report.sarif
+
+      - name: Trivy filesystem scan (JSON for the AI report)
+        if: always()
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          format: json
+          output: trivy-fs-report.json
+          severity: CRITICAL,HIGH,MEDIUM,LOW
+          exit-code: '0'
+
+      - name: Upload raw Trivy reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-raw-reports
+          path: |
+            trivy-fs-report.sarif
+            trivy-fs-report.json
+          if-no-files-found: warn
+          retention-days: 30
+
+      # ---- trivy-report-agent ----
+      # Runs the Claude Code CLI against .claude/agents/trivy-report-agent.md
+      # and writes .claude/reports/TRIVY_SECURITY_REPORT.md.
+      # Requires the ANTHROPIC_API_KEY repository secret.
+      - name: Install Claude Code CLI
+        if: always()
+        run: |
+          curl -fsSL https://claude.ai/install.sh | bash
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Run trivy-report-agent
+        if: always() && hashFiles('trivy-fs-report.json') != ''
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          mkdir -p .claude/reports
+          claude \
+            --agent trivy-report-agent \
+            --print \
+            --output-format text \
+            "Read the Trivy JSON scan report at trivy-fs-report.json in the repo root. Produce TRIVY_SECURITY_REPORT.md as described in .claude/agents/trivy-report-agent.md and write it to .claude/reports/TRIVY_SECURITY_REPORT.md."
+
+      - name: Upload Trivy security report
+        if: always() && hashFiles('.claude/reports/TRIVY_SECURITY_REPORT.md') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-security-report
+          path: .claude/reports/TRIVY_SECURITY_REPORT.md
+          retention-days: 90
+
+      - name: Commit Trivy security report back to branch
+        if: always() && hashFiles('.claude/reports/TRIVY_SECURITY_REPORT.md') != ''
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git pull --rebase origin "${GITHUB_REF_NAME}" || true
+          git add -f .claude/reports/TRIVY_SECURITY_REPORT.md
+          if git diff --cached --quiet; then
+            echo "No changes to report."
+          else
+            git commit -m "chore(security): refresh TRIVY_SECURITY_REPORT.md"
+            git push
+          fi
